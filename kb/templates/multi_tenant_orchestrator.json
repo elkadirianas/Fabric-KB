@@ -1,0 +1,155 @@
+{
+  "name": "pl_multi_tenant_orchestrator",
+  "description": "Template: Master orchestration pipeline that runs the same ingestion logic across multiple tenants, regions, or sources configured in a metadata table. Reads active configurations, iterates with ForEach, calls a child pipeline per tenant. Supports parallel execution with configurable batch size.",
+  "scenario_tags": ["multi_tenant", "multi_region", "orchestrator", "metadata_driven", "config_table", "master_pipeline"],
+  "when_to_use": "Same ingestion logic applies to multiple tenants, regions, or source systems that share a schema. Configuration (connection, table names, schedules) varies per entity. Central control needed.",
+  "properties": {
+    "activities": [
+      {
+        "name": "GetActiveTenantConfigs",
+        "type": "Lookup",
+        "dependsOn": [],
+        "policy": {"timeout": "0.00:05:00", "retry": 2, "retryIntervalInSeconds": 30},
+        "typeProperties": {
+          "source": {
+            "type": "LakehouseTableSource",
+            "query": {
+              "value": "@concat('SELECT tenant_id, tenant_name, source_connection, source_table, watermark_column, business_key, target_lakehouse FROM ingestion_config WHERE is_active = 1 AND pipeline_group = ''', pipeline().parameters.pipeline_group, '''')",
+              "type": "Expression"
+            }
+          },
+          "dataset": {
+            "referenceName": "ds_metadata_lakehouse",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": false
+        }
+      },
+      {
+        "name": "CheckConfigsExist",
+        "type": "IfCondition",
+        "dependsOn": [{"activity": "GetActiveTenantConfigs", "dependencyConditions": ["Succeeded"]}],
+        "typeProperties": {
+          "expression": {
+            "value": "@greater(length(activity('GetActiveTenantConfigs').output.value), 0)",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "ProcessEachTenant",
+              "type": "ForEach",
+              "dependsOn": [],
+              "typeProperties": {
+                "isSequential": false,
+                "batchCount": {
+                  "value": "@pipeline().parameters.parallel_tenant_count",
+                  "type": "Expression"
+                },
+                "items": {
+                  "value": "@activity('GetActiveTenantConfigs').output.value",
+                  "type": "Expression"
+                },
+                "activities": [
+                  {
+                    "name": "RunTenantPipeline",
+                    "type": "ExecutePipeline",
+                    "dependsOn": [],
+                    "typeProperties": {
+                      "pipeline": {
+                        "referenceName": "pl_watermark_incremental_load",
+                        "type": "PipelineReference"
+                      },
+                      "waitOnCompletion": true,
+                      "parameters": {
+                        "source_table": {
+                          "value": {"value": "@item().source_table", "type": "Expression"}
+                        },
+                        "source_schema": {
+                          "value": {"value": "dbo", "type": "Expression"}
+                        },
+                        "watermark_column": {
+                          "value": {"value": "@item().watermark_column", "type": "Expression"}
+                        },
+                        "business_key_column": {
+                          "value": {"value": "@item().business_key", "type": "Expression"}
+                        },
+                        "tenant_id": {
+                          "value": {"value": "@item().tenant_id", "type": "Expression"}
+                        },
+                        "alert_webhook_url": {
+                          "value": {"value": "@pipeline().parameters.alert_webhook_url", "type": "Expression"}
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "name": "LogTenantResult",
+                    "type": "Script",
+                    "dependsOn": [{"activity": "RunTenantPipeline", "dependencyConditions": ["Succeeded", "Failed"]}],
+                    "typeProperties": {
+                      "scripts": [{
+                        "text": {
+                          "value": "@concat('INSERT INTO tenant_run_log (master_run_id, tenant_id, tenant_name, pipeline_status, run_time) VALUES (''', pipeline().RunId, ''', ''', item().tenant_id, ''', ''', item().tenant_name, ''', ''', activity('RunTenantPipeline').Status, ''', ''', utcNow(), ''')')",
+                          "type": "Expression"
+                        },
+                        "type": "NonQuery"
+                      }]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "ifFalseActivities": [
+            {
+              "name": "LogNoActiveConfigs",
+              "type": "Script",
+              "dependsOn": [],
+              "typeProperties": {
+                "scripts": [{
+                  "text": {
+                    "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, status, notes, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''SKIPPED'', ''No active tenant configurations found for group: ', pipeline().parameters.pipeline_group, ''', ''', utcNow(), ''')')",
+                    "type": "Expression"
+                  },
+                  "type": "NonQuery"
+                }]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "SummarizeRun",
+        "type": "Script",
+        "dependsOn": [{"activity": "CheckConfigsExist", "dependencyConditions": ["Succeeded", "Failed"]}],
+        "typeProperties": {
+          "scripts": [{
+            "text": {
+              "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, status, notes, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''COMPLETED'', ''Master orchestration completed for group: ', pipeline().parameters.pipeline_group, ''', ''', utcNow(), ''')')",
+              "type": "Expression"
+            },
+            "type": "NonQuery"
+          }]
+        }
+      }
+    ],
+    "parameters": {
+      "pipeline_group": {
+        "type": "string",
+        "description": "Filter tag from ingestion_config table. Allows different master pipelines for different groups. E.g. sales_region or hr_tenants"
+      },
+      "parallel_tenant_count": {
+        "type": "integer",
+        "defaultValue": 5,
+        "description": "How many tenants to process in parallel. Keep low if source systems have connection limits."
+      },
+      "alert_webhook_url": {
+        "type": "string",
+        "description": "Teams or Slack webhook for failure alerts"
+      }
+    },
+    "variables": {},
+    "concurrency": 1,
+    "annotations": ["orchestrator", "multi-tenant", "metadata-driven", "master-pipeline"]
+  }
+}

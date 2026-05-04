@@ -1,0 +1,290 @@
+{
+  "name": "pl_foreach_files_to_lakehouse",
+  "description": "Template: Process multiple files from ADLS/OneLake that match a pattern. Lists files, filters by extension and optional date range, processes in parallel batches. Each file is copied to Bronze and a Spark notebook transforms to Silver.",
+  "scenario_tags": ["file", "many_files", "pattern", "foreach", "adls", "parallel", "batch"],
+  "when_to_use": "Source has many files (>10) in a folder with a naming pattern. Files arrive on a schedule. Need to process in parallel for speed. File count changes per run.",
+  "properties": {
+    "activities": [
+      {
+        "name": "ListSourceFiles",
+        "type": "GetMetadata",
+        "dependsOn": [],
+        "typeProperties": {
+          "dataset": {
+            "referenceName": "ds_source_folder",
+            "type": "DatasetReference",
+            "parameters": {
+              "folder_path": {
+                "value": "@pipeline().parameters.source_folder_path",
+                "type": "Expression"
+              }
+            }
+          },
+          "fieldList": ["childItems", "exists"]
+        }
+      },
+      {
+        "name": "CheckFolderExists",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "ListSourceFiles",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@activity('ListSourceFiles').output.exists",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "FilterTargetFiles",
+              "type": "Filter",
+              "dependsOn": [],
+              "typeProperties": {
+                "items": {
+                  "value": "@activity('ListSourceFiles').output.childItems",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@and(equals(item().type, 'File'), endswith(toLower(item().name), pipeline().parameters.file_extension))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ProcessFilesInParallel",
+              "type": "ForEach",
+              "dependsOn": [
+                {
+                  "activity": "FilterTargetFiles",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "isSequential": false,
+                "batchCount": 20,
+                "items": {
+                  "value": "@activity('FilterTargetFiles').output.value",
+                  "type": "Expression"
+                },
+                "activities": [
+                  {
+                    "name": "CopyFileToBronze",
+                    "type": "Copy",
+                    "dependsOn": [],
+                    "policy": {
+                      "timeout": "0.02:00:00",
+                      "retry": 2,
+                      "retryIntervalInSeconds": 30
+                    },
+                    "typeProperties": {
+                      "source": {
+                        "type": "DelimitedTextSource",
+                        "storeSettings": {
+                          "type": "AzureBlobFSReadSettings",
+                          "recursive": false,
+                          "wildcardFolderPath": {
+                            "value": "@pipeline().parameters.source_folder_path",
+                            "type": "Expression"
+                          },
+                          "wildcardFileName": {
+                            "value": "@item().name",
+                            "type": "Expression"
+                          },
+                          "enablePartitionDiscovery": false
+                        },
+                        "formatSettings": {
+                          "type": "DelimitedTextReadSettings"
+                        }
+                      },
+                      "sink": {
+                        "type": "LakehouseFileSink",
+                        "copyBehavior": "PreserveHierarchy"
+                      },
+                      "enableStaging": false
+                    }
+                  },
+                  {
+                    "name": "ArchiveProcessedFile",
+                    "type": "Copy",
+                    "dependsOn": [
+                      {
+                        "activity": "CopyFileToBronze",
+                        "dependencyConditions": ["Succeeded"]
+                      }
+                    ],
+                    "typeProperties": {
+                      "source": {
+                        "type": "BinarySource",
+                        "storeSettings": {
+                          "type": "AzureBlobFSReadSettings",
+                          "recursive": false,
+                          "wildcardFileName": {
+                            "value": "@item().name",
+                            "type": "Expression"
+                          }
+                        }
+                      },
+                      "sink": {
+                        "type": "BinarySink",
+                        "storeSettings": {
+                          "type": "AzureBlobFSWriteSettings"
+                        }
+                      },
+                      "deleteFilesAfterCompletion": true
+                    }
+                  },
+                  {
+                    "name": "MoveToDeadLetterOnFailure",
+                    "type": "Copy",
+                    "dependsOn": [
+                      {
+                        "activity": "CopyFileToBronze",
+                        "dependencyConditions": ["Failed"]
+                      }
+                    ],
+                    "typeProperties": {
+                      "source": {
+                        "type": "BinarySource",
+                        "storeSettings": {
+                          "type": "AzureBlobFSReadSettings",
+                          "recursive": false,
+                          "wildcardFileName": {
+                            "value": "@item().name",
+                            "type": "Expression"
+                          }
+                        }
+                      },
+                      "sink": {
+                        "type": "BinarySink",
+                        "storeSettings": {
+                          "type": "AzureBlobFSWriteSettings",
+                          "copyBehavior": "PreserveHierarchy"
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "name": "RunSparkSilverTransform",
+              "type": "ExecuteNotebook",
+              "dependsOn": [
+                {
+                  "activity": "ProcessFilesInParallel",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "policy": {
+                "timeout": "0.06:00:00",
+                "retry": 1,
+                "retryIntervalInSeconds": 120
+              },
+              "typeProperties": {
+                "notebook": {
+                  "referenceName": "nb_files_to_silver",
+                  "type": "NotebookReference"
+                },
+                "parameters": {
+                  "bronze_path": {
+                    "value": {
+                      "value": "@concat('Files/bronze/', pipeline().parameters.dataset_name, '/ingest_date=', formatDateTime(utcNow(), 'yyyy-MM-dd'))",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  },
+                  "silver_table": {
+                    "value": {
+                      "value": "@concat('silver_', pipeline().parameters.dataset_name)",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  },
+                  "ingest_date": {
+                    "value": {
+                      "value": "@formatDateTime(utcNow(), 'yyyy-MM-dd')",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  },
+                  "file_count": {
+                    "value": {
+                      "value": "@string(length(activity('FilterTargetFiles').output.value))",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ],
+          "ifFalseActivities": [
+            {
+              "name": "AlertFolderMissing",
+              "type": "WebActivity",
+              "dependsOn": [],
+              "typeProperties": {
+                "url": {
+                  "value": "@pipeline().parameters.alert_webhook_url",
+                  "type": "Expression"
+                },
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": {
+                  "value": "@concat('{\"text\": \"⚠️ Source folder not found: ', pipeline().parameters.source_folder_path, ' | Pipeline: ', pipeline().Pipeline, '\"}')",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "LogPipelineCompletion",
+        "type": "Script",
+        "dependsOn": [
+          {
+            "activity": "CheckFolderExists",
+            "dependencyConditions": ["Succeeded", "Failed"]
+          }
+        ],
+        "typeProperties": {
+          "scripts": [
+            {
+              "text": {
+                "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, source_folder, dataset_name, status, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''', pipeline().parameters.source_folder_path, ''', ''', pipeline().parameters.dataset_name, ''', ''', if(equals(activity('CheckFolderExists').Status, 'Succeeded'), 'SUCCEEDED', 'FAILED'), ''', ''', utcNow(), ''')')",
+                "type": "Expression"
+              },
+              "type": "NonQuery"
+            }
+          ]
+        }
+      }
+    ],
+    "parameters": {
+      "source_folder_path": {
+        "type": "string",
+        "description": "ADLS folder path containing source files. E.g. landing/sales/daily"
+      },
+      "file_extension": {
+        "type": "string",
+        "defaultValue": ".csv",
+        "description": "File extension to filter. E.g. .csv or .parquet or .json"
+      },
+      "dataset_name": {
+        "type": "string",
+        "description": "Logical name of the dataset. Used for Bronze path and Silver table naming. E.g. sales_orders"
+      },
+      "alert_webhook_url": {
+        "type": "string",
+        "description": "Teams or Slack webhook URL for alerts"
+      }
+    },
+    "variables": {},
+    "concurrency": 1,
+    "annotations": ["file-based", "foreach", "parallel", "batch", "medallion"]
+  }
+}

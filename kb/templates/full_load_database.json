@@ -1,0 +1,135 @@
+{
+  "name": "pl_full_load_database",
+  "description": "Template: Full load from a SQL database table to Fabric Lakehouse. Truncates Bronze table first (after validating source has rows), copies all data, then rebuilds Silver. Use only when table has no incremental column OR is small enough (< 5GB) to reload fully.",
+  "scenario_tags": ["database", "full_load", "truncate_reload", "sql", "small_table", "no_incremental"],
+  "when_to_use": "Source table has no reliable incremental column. OR first-time historical load. OR table is a dimension/lookup table that must always reflect current state. Table size must be manageable within schedule window.",
+  "properties": {
+    "activities": [
+      {
+        "name": "ValidateSourceHasRows",
+        "type": "Lookup",
+        "dependsOn": [],
+        "policy": {
+          "timeout": "0.00:10:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 30
+        },
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": {
+              "value": "@concat('SELECT COUNT(1) as row_count FROM ', pipeline().parameters.source_schema, '.', pipeline().parameters.source_table)",
+              "type": "Expression"
+            },
+            "queryTimeout": "00:10:00"
+          },
+          "dataset": {
+            "referenceName": "ds_source_sql",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "CheckSourceNotEmpty",
+        "type": "IfCondition",
+        "dependsOn": [{"activity": "ValidateSourceHasRows", "dependencyConditions": ["Succeeded"]}],
+        "typeProperties": {
+          "expression": {
+            "value": "@greater(activity('ValidateSourceHasRows').output.firstRow.row_count, 0)",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "FullCopyToBronze",
+              "type": "Copy",
+              "dependsOn": [],
+              "policy": {"timeout": "0.12:00:00", "retry": 3, "retryIntervalInSeconds": 60},
+              "typeProperties": {
+                "source": {
+                  "type": "SqlServerSource",
+                  "sqlReaderQuery": {
+                    "value": "@concat('SELECT *, GETUTCDATE() as _ingest_timestamp, ''', pipeline().RunId, ''' as _run_id, ''', formatDateTime(utcNow(), 'yyyy-MM-dd'), ''' as _ingest_date FROM ', pipeline().parameters.source_schema, '.', pipeline().parameters.source_table)",
+                    "type": "Expression"
+                  },
+                  "queryTimeout": "02:00:00"
+                },
+                "sink": {
+                  "type": "LakehouseTableSink",
+                  "tableOption": "autoCreate",
+                  "writeBehavior": "overwrite"
+                },
+                "enableStaging": false,
+                "dataIntegrationUnits": 8
+              }
+            },
+            {
+              "name": "RebuildSilverTable",
+              "type": "ExecuteNotebook",
+              "dependsOn": [{"activity": "FullCopyToBronze", "dependencyConditions": ["Succeeded"]}],
+              "policy": {"timeout": "0.04:00:00", "retry": 1, "retryIntervalInSeconds": 60},
+              "typeProperties": {
+                "notebook": {
+                  "referenceName": "nb_rebuild_silver_full",
+                  "type": "NotebookReference"
+                },
+                "parameters": {
+                  "bronze_table": {
+                    "value": {"value": "@concat('bronze_', pipeline().parameters.source_table)", "type": "Expression"},
+                    "type": "string"
+                  },
+                  "silver_table": {
+                    "value": {"value": "@concat('silver_', pipeline().parameters.source_table)", "type": "Expression"},
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "value": {"value": "@pipeline().RunId", "type": "Expression"},
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ],
+          "ifFalseActivities": [
+            {
+              "name": "AlertEmptySource",
+              "type": "WebActivity",
+              "dependsOn": [],
+              "typeProperties": {
+                "url": {"value": "@pipeline().parameters.alert_webhook_url", "type": "Expression"},
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": {
+                  "value": "@concat('{\"text\": \"⚠️ SKIPPED: Source table ', pipeline().parameters.source_table, ' returned 0 rows. Full load aborted to protect Silver table.\"}')",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "LogRun",
+        "type": "Script",
+        "dependsOn": [{"activity": "CheckSourceNotEmpty", "dependencyConditions": ["Succeeded", "Failed"]}],
+        "typeProperties": {
+          "scripts": [{
+            "text": {
+              "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, source_table, status, rows_copied, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''', pipeline().parameters.source_table, ''', ''', if(equals(activity('CheckSourceNotEmpty').Status, 'Succeeded'), 'SUCCEEDED', 'FAILED'), ''', ', string(if(equals(activity('ValidateSourceHasRows').output.firstRow.row_count, null), 0, activity('ValidateSourceHasRows').output.firstRow.row_count)), ', ''', utcNow(), ''')')",
+              "type": "Expression"
+            },
+            "type": "NonQuery"
+          }]
+        }
+      }
+    ],
+    "parameters": {
+      "source_table": {"type": "string", "description": "Table name. E.g. customers"},
+      "source_schema": {"type": "string", "defaultValue": "dbo"},
+      "alert_webhook_url": {"type": "string", "description": "Webhook for alerts"}
+    },
+    "variables": {},
+    "concurrency": 1,
+    "annotations": ["full-load", "sql-source", "dimension", "medallion"]
+  }
+}

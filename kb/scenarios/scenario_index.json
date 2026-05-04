@@ -1,0 +1,139 @@
+[
+  {
+    "scenario_id": "S01",
+    "template_file": "watermark_incremental_sql.json",
+    "title": "Incremental Load — SQL Source with Watermark",
+    "description": "SQL database table with a timestamp or sequence column. Load only new/changed records since last run. Merge into Silver on business key.",
+    "tags": ["database", "sql", "incremental", "watermark", "large_table", "upsert", "sqlserver", "oracle", "postgresql", "mysql"],
+    "matching_signals": {
+      "source_type": ["database", "sql"],
+      "has_incremental_column": true,
+      "has_cdc": false,
+      "total_size_gb_min": 0,
+      "file_based": false
+    },
+    "rules_to_inject": ["load_pattern_rules.md#Pattern2", "engine_selection_rules.md#Engine1", "error_handling_rules.md", "anti_patterns.md#Pattern5"],
+    "activities_used": ["Lookup", "Copy", "IfCondition", "ExecuteNotebook", "Script", "WebActivity"]
+  },
+  {
+    "scenario_id": "S02",
+    "template_file": "foreach_small_files.json",
+    "title": "Many Files with Pattern — Parallel ForEach",
+    "description": "Multiple files in a folder with a consistent extension and naming pattern. Process in parallel, archive successful files, move failed to dead-letter.",
+    "tags": ["file", "adls", "many_files", "foreach", "parallel", "batch", "csv", "parquet", "json", "pattern"],
+    "matching_signals": {
+      "source_type": ["file", "adls", "onelake", "blob"],
+      "file_count_min": 10,
+      "has_incremental_column": false,
+      "file_based": true
+    },
+    "rules_to_inject": ["load_pattern_rules.md#Pattern5", "engine_selection_rules.md#Engine2", "partitioning_rules.md#Rule1", "error_handling_rules.md#Rule4", "anti_patterns.md#Pattern9"],
+    "activities_used": ["GetMetadata", "Filter", "ForEach", "Copy", "ExecuteNotebook", "Script"]
+  },
+  {
+    "scenario_id": "S03",
+    "template_file": "api_paginated_until.json",
+    "title": "REST API — Paginated Ingestion",
+    "description": "External REST API that returns paged results. Loop through all pages, write raw JSON responses to Bronze, parse and flatten in Spark notebook.",
+    "tags": ["api", "rest", "http", "pagination", "until", "json", "web_activity", "external"],
+    "matching_signals": {
+      "source_type": ["api", "rest", "http"],
+      "has_pagination": true,
+      "file_based": false
+    },
+    "rules_to_inject": ["load_pattern_rules.md#Pattern5", "engine_selection_rules.md#Engine1", "error_handling_rules.md#Rule2", "anti_patterns.md#Pattern7"],
+    "activities_used": ["SetVariable", "Until", "WebActivity", "Copy", "ExecuteNotebook", "Script"]
+  },
+  {
+    "scenario_id": "S04",
+    "template_file": "full_load_database.json",
+    "title": "Full Load — SQL Source (Truncate + Reload)",
+    "description": "Complete reload of a SQL table. Validates source is not empty before truncating Silver. Use for small dimension tables or sources with no incremental signal.",
+    "tags": ["database", "sql", "full_load", "dimension", "lookup_table", "small_table", "truncate_reload"],
+    "matching_signals": {
+      "source_type": ["database", "sql"],
+      "has_incremental_column": false,
+      "has_cdc": false,
+      "total_size_gb_max": 5,
+      "file_based": false
+    },
+    "rules_to_inject": ["load_pattern_rules.md#Pattern1", "engine_selection_rules.md#Engine1", "error_handling_rules.md#Rule3", "anti_patterns.md#Pattern4"],
+    "activities_used": ["Lookup", "IfCondition", "Copy", "ExecuteNotebook", "WebActivity", "Script"]
+  },
+  {
+    "scenario_id": "S05",
+    "template_file": "multi_tenant_orchestrator.json",
+    "title": "Multi-Tenant / Multi-Region Orchestrator",
+    "description": "Master pipeline that reads active tenant/region configurations from a metadata table and triggers a child ingestion pipeline per entity in parallel. Central control, config-driven.",
+    "tags": ["orchestrator", "multi_tenant", "multi_region", "metadata_driven", "config_table", "master", "parallel"],
+    "matching_signals": {
+      "tenant_count_min": 2,
+      "config_driven": true,
+      "same_schema_across_sources": true
+    },
+    "rules_to_inject": ["error_handling_rules.md", "partitioning_rules.md#Rule6"],
+    "activities_used": ["Lookup", "IfCondition", "ForEach", "ExecutePipeline", "Script"]
+  },
+  {
+    "scenario_id": "S06",
+    "template_file": "watermark_incremental_sql.json",
+    "title": "Append-Only Incremental (Logs / Events / Transactions)",
+    "description": "Source table is append-only — records never change after insert. Use watermark but skip MERGE — use append write mode throughout. No deduplication needed.",
+    "tags": ["database", "append_only", "logs", "events", "transactions", "audit", "incremental"],
+    "matching_signals": {
+      "source_type": ["database"],
+      "has_incremental_column": true,
+      "is_append_only": true,
+      "update_count": 0,
+      "delete_count": 0
+    },
+    "modification_note": "Use this template but change Silver notebook to append mode instead of MERGE. No business key deduplication needed.",
+    "rules_to_inject": ["load_pattern_rules.md#Pattern4", "partitioning_rules.md#Rule2"],
+    "activities_used": ["Lookup", "Copy", "ExecuteNotebook", "Script"]
+  },
+  {
+    "scenario_id": "S07",
+    "title": "Single Large File — Spark Direct Processing",
+    "description": "One large file (> 500MB) arriving on schedule. Skip pipeline Copy Activity overhead — use Spark notebook to read directly from source path, transform, and write Delta Silver. Pipeline only handles orchestration.",
+    "tags": ["file", "large_file", "spark", "single_file", "parquet", "csv", "schedule"],
+    "template_file": null,
+    "build_from_scratch_guidance": "No specific template — build a pipeline with: (1) GetMetadata to verify file exists and get size, (2) ExecuteNotebook that reads directly from ADLS path using Spark, handles Bronze landing and Silver transform in one notebook. Copy Activity is NOT needed for large files — Spark reads directly.",
+    "matching_signals": {
+      "source_type": ["file"],
+      "file_count": 1,
+      "avg_file_size_gb_min": 0.5,
+      "file_based": true
+    },
+    "rules_to_inject": ["engine_selection_rules.md#Engine2", "partitioning_rules.md#Rule4", "anti_patterns.md#Pattern2"],
+    "activities_used": ["GetMetadata", "IfCondition", "ExecuteNotebook", "Script", "WebActivity"]
+  },
+  {
+    "scenario_id": "S08",
+    "title": "SharePoint / Excel — Dataflow Gen2",
+    "description": "Excel or SharePoint List source. Use Dataflow Gen2 for connectivity. Wrap in a pipeline for scheduling and error handling. Optional downstream Notebook for Silver.",
+    "tags": ["sharepoint", "excel", "dataflow_gen2", "saas", "business_user", "office365"],
+    "template_file": null,
+    "build_from_scratch_guidance": "Build pipeline with: (1) ExecuteDataflow activity pointing to the Dataflow Gen2 that reads SharePoint/Excel and writes to Lakehouse Bronze table, (2) Optional ExecuteNotebook for Silver transformation, (3) Script for logging. Dataflow handles connector complexity.",
+    "matching_signals": {
+      "source_type": ["sharepoint", "excel", "onedrive", "office365"],
+      "requires_gui_connector": true
+    },
+    "rules_to_inject": ["engine_selection_rules.md#Engine3", "error_handling_rules.md"],
+    "activities_used": ["ExecuteDataflow", "ExecuteNotebook", "Script", "WebActivity"]
+  },
+  {
+    "scenario_id": "S09",
+    "title": "Daily Snapshot with Date Partition (Full Extract, Keep History)",
+    "description": "Source sends a complete extract every day. Do not overwrite history — partition Bronze and Silver by snapshot_date. Each run adds a new partition.",
+    "tags": ["file", "database", "snapshot", "full_extract", "date_partition", "historical", "point_in_time"],
+    "template_file": "full_load_database.json",
+    "modification_note": "Use full load template but change Silver write mode from overwrite to append with partition on snapshot_date. Add snapshot_date column to all records. Never overwrite existing partitions.",
+    "matching_signals": {
+      "has_incremental_column": false,
+      "extract_type": "daily_full_snapshot",
+      "need_historical_versions": true
+    },
+    "rules_to_inject": ["load_pattern_rules.md#Pattern6", "partitioning_rules.md#Rule1", "partitioning_rules.md#Rule2"],
+    "activities_used": ["Copy", "ExecuteNotebook", "Script"]
+  }
+]

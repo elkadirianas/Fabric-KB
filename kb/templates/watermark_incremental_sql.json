@@ -1,0 +1,272 @@
+{
+  "name": "pl_watermark_incremental_load",
+  "description": "Template: Watermark-based incremental load from a SQL source to Fabric Lakehouse. Reads only records modified since the last successful run. Handles zero-row runs safely (does not advance watermark). Logs every run to metadata table.",
+  "scenario_tags": ["database", "incremental", "watermark", "sql", "large_table", "upsert"],
+  "when_to_use": "Source has a reliable timestamp or sequence column. Table is too large for full reload. Source may have updates to existing records (requires MERGE in Silver notebook).",
+  "properties": {
+    "activities": [
+      {
+        "name": "LookupLastWatermark",
+        "type": "Lookup",
+        "dependsOn": [],
+        "policy": {
+          "timeout": "0.00:10:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 30
+        },
+        "typeProperties": {
+          "source": {
+            "type": "LakehouseTableSource",
+            "query": {
+              "value": "@concat('SELECT COALESCE(MAX(last_watermark), ''1900-01-01T00:00:00Z'') as last_watermark FROM pipeline_watermarks WHERE pipeline_name = ''', pipeline().Pipeline, ''' AND source_table = ''', pipeline().parameters.source_table, '''')",
+              "type": "Expression"
+            }
+          },
+          "dataset": {
+            "referenceName": "ds_metadata_lakehouse",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "CopyIncrementalToBronze",
+        "type": "Copy",
+        "dependsOn": [
+          {
+            "activity": "LookupLastWatermark",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 3,
+          "retryIntervalInSeconds": 60
+        },
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": {
+              "value": "@concat('SELECT *, GETUTCDATE() as _ingest_timestamp, ''', pipeline().RunId, ''' as _run_id FROM ', pipeline().parameters.source_schema, '.', pipeline().parameters.source_table, ' WHERE ', pipeline().parameters.watermark_column, ' > ''', activity('LookupLastWatermark').output.firstRow.last_watermark, ''' AND ', pipeline().parameters.watermark_column, ' <= GETUTCDATE()')",
+              "type": "Expression"
+            },
+            "queryTimeout": "02:00:00",
+            "partitionOption": "None"
+          },
+          "sink": {
+            "type": "LakehouseTableSink",
+            "tableOption": "autoCreate",
+            "writeBehavior": "append"
+          },
+          "enableStaging": false,
+          "dataIntegrationUnits": 4
+        }
+      },
+      {
+        "name": "CheckRowsCopied",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "CopyIncrementalToBronze",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@greater(activity('CopyIncrementalToBronze').output.rowsCopied, 0)",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "RunSilverMerge",
+              "type": "ExecuteNotebook",
+              "dependsOn": [],
+              "policy": {
+                "timeout": "0.04:00:00",
+                "retry": 1,
+                "retryIntervalInSeconds": 60
+              },
+              "typeProperties": {
+                "notebook": {
+                  "referenceName": "nb_silver_merge_generic",
+                  "type": "NotebookReference"
+                },
+                "parameters": {
+                  "bronze_table": {
+                    "value": {
+                      "value": "@concat('bronze_', pipeline().parameters.source_table)",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  },
+                  "silver_table": {
+                    "value": {
+                      "value": "@concat('silver_', pipeline().parameters.source_table)",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  },
+                  "business_key": {
+                    "value": {
+                      "value": "@pipeline().parameters.business_key_column",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "value": {
+                      "value": "@pipeline().RunId",
+                      "type": "Expression"
+                    },
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            {
+              "name": "UpdateWatermark",
+              "type": "Script",
+              "dependsOn": [
+                {
+                  "activity": "RunSilverMerge",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "scripts": [
+                  {
+                    "text": {
+                      "value": "@concat('MERGE pipeline_watermarks AS target USING (SELECT ''', pipeline().Pipeline, ''' as pipeline_name, ''', pipeline().parameters.source_table, ''' as source_table, GETUTCDATE() as last_watermark, ', string(activity('CopyIncrementalToBronze').output.rowsCopied), ' as last_rows_copied, ''', pipeline().RunId, ''' as last_run_id) AS source ON target.pipeline_name = source.pipeline_name AND target.source_table = source.source_table WHEN MATCHED THEN UPDATE SET target.last_watermark = source.last_watermark, target.last_rows_copied = source.last_rows_copied, target.last_run_id = source.last_run_id, target.updated_at = GETUTCDATE() WHEN NOT MATCHED THEN INSERT (pipeline_name, source_table, last_watermark, last_rows_copied, last_run_id, updated_at) VALUES (source.pipeline_name, source.source_table, source.last_watermark, source.last_rows_copied, source.last_run_id, GETUTCDATE())')",
+                      "type": "Expression"
+                    },
+                    "type": "NonQuery"
+                  }
+                ]
+              }
+            }
+          ],
+          "ifFalseActivities": [
+            {
+              "name": "LogZeroRowsWarning",
+              "type": "Script",
+              "dependsOn": [],
+              "typeProperties": {
+                "scripts": [
+                  {
+                    "text": {
+                      "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, source_table, status, rows_copied, notes, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''', pipeline().parameters.source_table, ''', ''ZERO_ROWS'', 0, ''No new data since last watermark - watermark NOT advanced'', ''', utcNow(), ''')')",
+                      "type": "Expression"
+                    },
+                    "type": "NonQuery"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "LogSuccessfulRun",
+        "type": "Script",
+        "dependsOn": [
+          {
+            "activity": "CheckRowsCopied",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "typeProperties": {
+          "scripts": [
+            {
+              "text": {
+                "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, source_table, status, rows_copied, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''', pipeline().parameters.source_table, ''', ''SUCCEEDED'', ', string(activity('CopyIncrementalToBronze').output.rowsCopied), ', ''', utcNow(), ''')')",
+                "type": "Expression"
+              },
+              "type": "NonQuery"
+            }
+          ]
+        }
+      },
+      {
+        "name": "HandleCopyFailure",
+        "type": "Script",
+        "dependsOn": [
+          {
+            "activity": "CopyIncrementalToBronze",
+            "dependencyConditions": ["Failed"]
+          }
+        ],
+        "typeProperties": {
+          "scripts": [
+            {
+              "text": {
+                "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, source_table, status, rows_copied, error_message, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''', pipeline().parameters.source_table, ''', ''FAILED'', 0, ''', replace(activity('CopyIncrementalToBronze').error.message, '''', ''''''), ''', ''', utcNow(), ''')')",
+                "type": "Expression"
+              },
+              "type": "NonQuery"
+            }
+          ]
+        }
+      },
+      {
+        "name": "SendFailureAlert",
+        "type": "WebActivity",
+        "dependsOn": [
+          {
+            "activity": "HandleCopyFailure",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "policy": {
+          "timeout": "0.00:05:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 30
+        },
+        "typeProperties": {
+          "url": {
+            "value": "@pipeline().parameters.alert_webhook_url",
+            "type": "Expression"
+          },
+          "method": "POST",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": {
+            "value": "@concat('{\"text\": \"Pipeline FAILED: ', pipeline().Pipeline, ' | Table: ', pipeline().parameters.source_table, ' | RunId: ', pipeline().RunId, ' | Time: ', utcNow(), '\"}')",
+            "type": "Expression"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "source_table": {
+        "type": "string",
+        "description": "Source table name without schema. E.g. orders"
+      },
+      "source_schema": {
+        "type": "string",
+        "defaultValue": "dbo",
+        "description": "Source schema. E.g. dbo"
+      },
+      "watermark_column": {
+        "type": "string",
+        "description": "Column used as watermark. Must be datetime or numeric. E.g. modified_at"
+      },
+      "business_key_column": {
+        "type": "string",
+        "description": "Primary/business key column(s) for MERGE in Silver. E.g. order_id or order_id,line_id"
+      },
+      "alert_webhook_url": {
+        "type": "string",
+        "description": "Teams or Slack webhook URL for failure notifications"
+      }
+    },
+    "variables": {
+      "rows_copied_count": {
+        "type": "Integer",
+        "defaultValue": 0
+      }
+    },
+    "concurrency": 1,
+    "annotations": ["incremental", "watermark", "sql-source", "medallion"]
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "activity_type": "ForEach",
+  "description": "Iterates over a collection (array) and executes child activities for each item. Use for processing multiple files, multiple tables, or multiple regions/tenants. Can run iterations sequentially or in parallel batches.",
+  "required_properties": [
+    "name",
+    "type",
+    "typeProperties.items",
+    "typeProperties.activities"
+  ],
+  "key_properties": {
+    "isSequential": "boolean — true = one at a time, false = parallel batches (default false)",
+    "batchCount": "integer — max parallel iterations when isSequential=false. Max value: 50. Default: 20",
+    "items": "expression — must resolve to an array. E.g. @activity('GetFiles').output.childItems",
+    "activities": "array — child activities that execute per iteration. Reference current item as @item()"
+  },
+  "item_reference": "Within child activities, reference the current iteration item as @item() or @item().propertyName",
+  "notes": [
+    "ForEach cannot directly contain another ForEach — flatten nested loops with a different approach",
+    "Child activities share the same pipeline parameter scope",
+    "If any child activity fails with default settings, the entire ForEach fails after all running batches complete",
+    "Use @range(0, 10) to generate a numeric sequence as the items array"
+  ],
+  "working_example": {
+    "description": "Process a list of files retrieved from Get Metadata, copy each to Bronze",
+    "json": {
+      "name": "ForEachFile",
+      "type": "ForEach",
+      "dependsOn": [{"activity": "FilterNewFiles", "dependencyConditions": ["Succeeded"]}],
+      "typeProperties": {
+        "isSequential": false,
+        "batchCount": 20,
+        "items": {
+          "value": "@activity('FilterNewFiles').output.value",
+          "type": "Expression"
+        },
+        "activities": [
+          {
+            "name": "CopyEachFile",
+            "type": "Copy",
+            "dependsOn": [],
+            "typeProperties": {
+              "source": {
+                "type": "DelimitedTextSource",
+                "storeSettings": {
+                  "type": "AzureBlobFSReadSettings",
+                  "recursive": false,
+                  "wildcardFolderPath": {
+                    "value": "@concat('landing/sales/', item().name)",
+                    "type": "Expression"
+                  }
+                }
+              },
+              "sink": {
+                "type": "LakehouseFileSink",
+                "copyBehavior": "PreserveHierarchy"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

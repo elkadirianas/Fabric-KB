@@ -1,0 +1,269 @@
+{
+  "name": "pl_api_paginated_ingestion",
+  "description": "Template: Ingest data from a paginated REST API. Loops through all pages using an Until loop, writes each page response as a JSON file to Bronze, then runs a Spark notebook to parse and flatten into Silver Delta table. Handles token-based and offset-based pagination.",
+  "scenario_tags": ["api", "rest", "pagination", "until", "web_activity", "json", "http"],
+  "when_to_use": "Source is a REST API that returns data in pages. API uses either page number, offset, or next_page_token for pagination. Source does not have a file or database connector.",
+  "properties": {
+    "activities": [
+      {
+        "name": "InitializeVariables",
+        "type": "SetVariable",
+        "dependsOn": [],
+        "typeProperties": {
+          "variableName": "current_page",
+          "value": {
+            "value": "@pipeline().parameters.start_page",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "PaginateAPIUntilComplete",
+        "type": "Until",
+        "dependsOn": [
+          {
+            "activity": "InitializeVariables",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(equals(variables('has_more_pages'), false), greater(variables('current_page'), pipeline().parameters.max_pages_safety_limit))",
+            "type": "Expression"
+          },
+          "timeout": "0.08:00:00",
+          "activities": [
+            {
+              "name": "CallAPIPage",
+              "type": "WebActivity",
+              "dependsOn": [],
+              "policy": {
+                "timeout": "0.00:05:00",
+                "retry": 5,
+                "retryIntervalInSeconds": 120
+              },
+              "typeProperties": {
+                "url": {
+                  "value": "@concat(pipeline().parameters.api_base_url, pipeline().parameters.api_endpoint, '?page=', variables('current_page'), '&page_size=', pipeline().parameters.page_size)",
+                  "type": "Expression"
+                },
+                "method": "GET",
+                "headers": {
+                  "Authorization": {
+                    "value": "@concat('Bearer ', pipeline().parameters.api_bearer_token)",
+                    "type": "Expression"
+                  },
+                  "Content-Type": "application/json",
+                  "Accept": "application/json"
+                }
+              }
+            },
+            {
+              "name": "WritePageToBronze",
+              "type": "Copy",
+              "dependsOn": [
+                {
+                  "activity": "CallAPIPage",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "source": {
+                  "type": "HttpSource",
+                  "httpRequestTimeout": "00:05:00"
+                },
+                "sink": {
+                  "type": "JsonSink",
+                  "storeSettings": {
+                    "type": "AzureBlobFSWriteSettings"
+                  },
+                  "formatSettings": {
+                    "type": "JsonWriteSettings",
+                    "filePattern": "arrayOfObjects"
+                  }
+                }
+              }
+            },
+            {
+              "name": "CheckHasMorePages",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "WritePageToBronze",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "has_more_pages",
+                "value": {
+                  "value": "@if(\n  and(\n    not(equals(activity('CallAPIPage').output, null)),\n    not(equals(activity('CallAPIPage').output.data, null)),\n    greater(length(activity('CallAPIPage').output.data), 0)\n  ),\n  true,\n  false\n)",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "IncrementPageCounter",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CheckHasMorePages",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "current_page",
+                "value": {
+                  "value": "@add(variables('current_page'), 1)",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "TransformBronzeToSilver",
+        "type": "ExecuteNotebook",
+        "dependsOn": [
+          {
+            "activity": "PaginateAPIUntilComplete",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "policy": {
+          "timeout": "0.04:00:00",
+          "retry": 1,
+          "retryIntervalInSeconds": 60
+        },
+        "typeProperties": {
+          "notebook": {
+            "referenceName": "nb_api_json_to_silver",
+            "type": "NotebookReference"
+          },
+          "parameters": {
+            "bronze_path": {
+              "value": {
+                "value": "@concat('Files/bronze/', pipeline().parameters.dataset_name, '/ingest_date=', formatDateTime(utcNow(), 'yyyy-MM-dd'))",
+                "type": "Expression"
+              },
+              "type": "string"
+            },
+            "silver_table": {
+              "value": {
+                "value": "@concat('silver_', pipeline().parameters.dataset_name)",
+                "type": "Expression"
+              },
+              "type": "string"
+            },
+            "pages_ingested": {
+              "value": {
+                "value": "@string(variables('current_page'))",
+                "type": "Expression"
+              },
+              "type": "string"
+            },
+            "run_id": {
+              "value": {
+                "value": "@pipeline().RunId",
+                "type": "Expression"
+              },
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "name": "LogCompletion",
+        "type": "Script",
+        "dependsOn": [
+          {
+            "activity": "TransformBronzeToSilver",
+            "dependencyConditions": ["Succeeded", "Failed"]
+          }
+        ],
+        "typeProperties": {
+          "scripts": [
+            {
+              "text": {
+                "value": "@concat('INSERT INTO pipeline_run_log (pipeline_name, run_id, dataset_name, status, pages_fetched, run_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''', pipeline().parameters.dataset_name, ''', ''', if(equals(activity('TransformBronzeToSilver').Status, 'Succeeded'), 'SUCCEEDED', 'FAILED'), ''', ', string(variables('current_page')), ', ''', utcNow(), ''')')",
+                "type": "Expression"
+              },
+              "type": "NonQuery"
+            }
+          ]
+        }
+      },
+      {
+        "name": "AlertOnFailure",
+        "type": "WebActivity",
+        "dependsOn": [
+          {
+            "activity": "PaginateAPIUntilComplete",
+            "dependencyConditions": ["Failed"]
+          }
+        ],
+        "typeProperties": {
+          "url": {
+            "value": "@pipeline().parameters.alert_webhook_url",
+            "type": "Expression"
+          },
+          "method": "POST",
+          "headers": {"Content-Type": "application/json"},
+          "body": {
+            "value": "@concat('{\"text\": \"API Ingestion FAILED: ', pipeline().parameters.dataset_name, ' at page ', string(variables('current_page')), ' | Pipeline: ', pipeline().Pipeline, ' | RunId: ', pipeline().RunId, '\"}')",
+            "type": "Expression"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "api_base_url": {
+        "type": "string",
+        "description": "Base URL of the API. E.g. https://api.example.com"
+      },
+      "api_endpoint": {
+        "type": "string",
+        "description": "API endpoint path. E.g. /v1/orders"
+      },
+      "api_bearer_token": {
+        "type": "string",
+        "description": "Bearer token for authentication. Reference a Key Vault secret in production."
+      },
+      "page_size": {
+        "type": "integer",
+        "defaultValue": 100,
+        "description": "Number of records per page"
+      },
+      "start_page": {
+        "type": "integer",
+        "defaultValue": 1,
+        "description": "First page number (1 for most APIs, 0 for zero-indexed)"
+      },
+      "max_pages_safety_limit": {
+        "type": "integer",
+        "defaultValue": 1000,
+        "description": "Maximum pages to fetch as a safety guard against infinite loops"
+      },
+      "dataset_name": {
+        "type": "string",
+        "description": "Logical dataset name for Bronze path and Silver table. E.g. crm_contacts"
+      },
+      "alert_webhook_url": {
+        "type": "string",
+        "description": "Teams or Slack webhook URL for failure alerts"
+      }
+    },
+    "variables": {
+      "current_page": {
+        "type": "Integer",
+        "defaultValue": 1
+      },
+      "has_more_pages": {
+        "type": "Boolean",
+        "defaultValue": true
+      }
+    },
+    "concurrency": 1,
+    "annotations": ["api", "rest", "pagination", "json", "medallion"]
+  }
+}

@@ -1,0 +1,429 @@
+[
+  {
+    "activity_type": "Lookup",
+    "description": "Executes a query or reads from a dataset and returns rows. Commonly used to read watermarks, config values, or list of entities from a metadata table. Returns up to 5000 rows.",
+    "required_properties": ["name", "type", "typeProperties.source", "typeProperties.dataset"],
+    "key_properties": {
+      "firstRowOnly": "boolean — true returns only first row as output.firstRow, false returns all rows as output.value array (default: true)"
+    },
+    "output_access": {
+      "first_row_only_true": "@{activity('LookupName').output.firstRow.column_name}",
+      "first_row_only_false": "@{activity('LookupName').output.value}  — returns array, use in ForEach items"
+    },
+    "working_example": {
+      "description": "Read last watermark from metadata table",
+      "json": {
+        "name": "LookupLastWatermark",
+        "type": "Lookup",
+        "dependsOn": [],
+        "typeProperties": {
+          "source": {
+            "type": "LakehouseTableSource",
+            "query": {
+              "value": "@concat('SELECT last_watermark FROM pipeline_watermarks WHERE pipeline_name = ''', pipeline().Pipeline, ''' AND table_name = ''orders''')",
+              "type": "Expression"
+            }
+          },
+          "dataset": {
+            "referenceName": "MetadataLakehouseDataset",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": true
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "GetMetadata",
+    "description": "Retrieves metadata about a file or folder: existence, size, last modified time, child items list. Use to check if a file exists before copy, or to list files in a folder for ForEach.",
+    "required_properties": ["name", "type", "typeProperties.dataset", "typeProperties.fieldList"],
+    "valid_fieldList_values": [
+      "exists",
+      "itemName",
+      "itemType",
+      "size",
+      "lastModified",
+      "childItems",
+      "contentMD5",
+      "structure",
+      "columnCount"
+    ],
+    "output_access": {
+      "exists": "@{activity('GetMeta').output.exists}",
+      "childItems": "@{activity('GetMeta').output.childItems}  — array of {name, type} objects",
+      "lastModified": "@{activity('GetMeta').output.lastModified}"
+    },
+    "working_example": {
+      "description": "List all files in a landing folder",
+      "json": {
+        "name": "ListLandingFiles",
+        "type": "GetMetadata",
+        "dependsOn": [],
+        "typeProperties": {
+          "dataset": {
+            "referenceName": "LandingFolderDataset",
+            "type": "DatasetReference"
+          },
+          "fieldList": ["childItems", "lastModified", "exists"]
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "Filter",
+    "description": "Filters an array based on a condition. Use after GetMetadata childItems to filter files by extension, date, or name pattern. Returns filtered items as output.value array.",
+    "required_properties": ["name", "type", "typeProperties.items", "typeProperties.condition"],
+    "output_access": "@{activity('FilterActivity').output.value}  — filtered array",
+    "working_example": {
+      "description": "Filter only .csv files modified after a date",
+      "json": {
+        "name": "FilterCSVFiles",
+        "type": "Filter",
+        "dependsOn": [{"activity": "ListLandingFiles", "dependencyConditions": ["Succeeded"]}],
+        "typeProperties": {
+          "items": {
+            "value": "@activity('ListLandingFiles').output.childItems",
+            "type": "Expression"
+          },
+          "condition": {
+            "value": "@endswith(item().name, '.csv')",
+            "type": "Expression"
+          }
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "IfCondition",
+    "description": "Executes different sets of activities based on a boolean expression. Use for branching logic: row count validation, existence checks, error routing.",
+    "required_properties": ["name", "type", "typeProperties.expression", "typeProperties.ifTrueActivities"],
+    "optional_properties": ["typeProperties.ifFalseActivities"],
+    "working_example": {
+      "description": "Branch on whether rows were copied",
+      "json": {
+        "name": "CheckRowsCopied",
+        "type": "IfCondition",
+        "dependsOn": [{"activity": "CopyData", "dependencyConditions": ["Succeeded"]}],
+        "typeProperties": {
+          "expression": {
+            "value": "@greater(activity('CopyData').output.rowsCopied, 0)",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "UpdateWatermark",
+              "type": "Script",
+              "dependsOn": [],
+              "typeProperties": {
+                "scripts": [{
+                  "text": {
+                    "value": "@concat('UPDATE pipeline_watermarks SET last_watermark = ''', utcNow(), ''' WHERE pipeline_name = ''', pipeline().Pipeline, '''')",
+                    "type": "Expression"
+                  },
+                  "type": "NonQuery"
+                }]
+              }
+            }
+          ],
+          "ifFalseActivities": [
+            {
+              "name": "LogZeroRows",
+              "type": "Script",
+              "dependsOn": [],
+              "typeProperties": {
+                "scripts": [{
+                  "text": {
+                    "value": "@concat('INSERT INTO pipeline_run_log VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''ZERO_ROWS'', ''', utcNow(), ''')')",
+                    "type": "Expression"
+                  },
+                  "type": "NonQuery"
+                }]
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "Until",
+    "description": "Repeats child activities until a condition becomes true. Use for API pagination, polling for file arrival, or retry loops. ALWAYS include a maximum iteration guard to prevent infinite loops.",
+    "required_properties": ["name", "type", "typeProperties.expression", "typeProperties.activities"],
+    "optional_properties": ["typeProperties.timeout"],
+    "key_properties": {
+      "expression": "boolean expression — loop continues while FALSE, stops when TRUE",
+      "timeout": "string — max duration for the entire Until loop e.g. '0.04:00:00' (4 hours). Always set this."
+    },
+    "critical_rule": "ALWAYS include a page counter or iteration counter as a second OR condition in the expression to prevent infinite loops. E.g. @or(equals(variables('has_more'), false), greater(variables('iteration_count'), 500))",
+    "working_example": {
+      "description": "Paginated API call with token-based pagination",
+      "json": {
+        "name": "PaginateAPI",
+        "type": "Until",
+        "dependsOn": [],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(equals(variables('has_more_pages'), false), greater(variables('page_number'), 500))",
+            "type": "Expression"
+          },
+          "timeout": "0.04:00:00",
+          "activities": [
+            {
+              "name": "CallAPIPage",
+              "type": "WebActivity",
+              "dependsOn": [],
+              "typeProperties": {
+                "url": {
+                  "value": "@concat(pipeline().parameters.api_base_url, '?page=', variables('page_number'), '&page_size=100')",
+                  "type": "Expression"
+                },
+                "method": "GET",
+                "headers": {
+                  "Authorization": {
+                    "value": "@concat('Bearer ', pipeline().parameters.api_token)",
+                    "type": "Expression"
+                  }
+                }
+              }
+            },
+            {
+              "name": "WritePageToBronze",
+              "type": "Copy",
+              "dependsOn": [{"activity": "CallAPIPage", "dependencyConditions": ["Succeeded"]}],
+              "typeProperties": {
+                "source": {
+                  "type": "HttpSource"
+                },
+                "sink": {
+                  "type": "JsonSink",
+                  "storeSettings": {
+                    "type": "AzureBlobFSWriteSettings"
+                  },
+                  "formatSettings": {
+                    "type": "JsonWriteSettings",
+                    "filePattern": "arrayOfObjects"
+                  }
+                }
+              }
+            },
+            {
+              "name": "SetNextPage",
+              "type": "SetVariable",
+              "dependsOn": [{"activity": "WritePageToBronze", "dependencyConditions": ["Succeeded"]}],
+              "typeProperties": {
+                "variableName": "page_number",
+                "value": {
+                  "value": "@add(variables('page_number'), 1)",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CheckHasMore",
+              "type": "SetVariable",
+              "dependsOn": [{"activity": "SetNextPage", "dependencyConditions": ["Succeeded"]}],
+              "typeProperties": {
+                "variableName": "has_more_pages",
+                "value": {
+                  "value": "@if(equals(activity('CallAPIPage').output.ADFWebActivityResponseHeaders, null), false, not(equals(activity('CallAPIPage').output.next_page_token, null)))",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "WebActivity",
+    "description": "Makes an HTTP request to any REST endpoint. Use for calling APIs, sending alerts to Teams/Slack webhooks, triggering Logic Apps, or any HTTP-based action.",
+    "required_properties": ["name", "type", "typeProperties.url", "typeProperties.method"],
+    "optional_properties": ["typeProperties.headers", "typeProperties.body", "typeProperties.authentication"],
+    "valid_methods": ["GET", "POST", "PUT", "DELETE", "PATCH"],
+    "key_properties": {
+      "url": "expression — target URL",
+      "method": "string — HTTP verb",
+      "headers": "object — key-value pairs",
+      "body": "expression — request body for POST/PUT",
+      "authentication": "object — type: MSI | Basic | ClientCertificate"
+    },
+    "output_access": "@{activity('WebActivity').output}  — full response body as object",
+    "policy_note": "Always add retry with interval respecting API rate limits",
+    "working_example": {
+      "description": "Send Teams alert on pipeline failure",
+      "json": {
+        "name": "SendTeamsAlert",
+        "type": "WebActivity",
+        "dependsOn": [{"activity": "CopyData", "dependencyConditions": ["Failed"]}],
+        "policy": {"timeout": "0.00:10:00", "retry": 2, "retryIntervalInSeconds": 30},
+        "typeProperties": {
+          "url": {
+            "value": "@pipeline().parameters.teams_webhook_url",
+            "type": "Expression"
+          },
+          "method": "POST",
+          "headers": {"Content-Type": "application/json"},
+          "body": {
+            "value": "@concat('{\"text\": \"⚠️ Pipeline **', pipeline().Pipeline, '** FAILED at ', utcNow(), '. RunId: ', pipeline().RunId, '. Error: ', activity('CopyData').error.message, '\"}')",
+            "type": "Expression"
+          }
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "ExecutePipeline",
+    "description": "Calls another pipeline. Use for modular orchestration — a master pipeline calls child pipelines per table or per source. Supports wait-for-completion or fire-and-forget.",
+    "required_properties": ["name", "type", "typeProperties.pipeline.referenceName"],
+    "key_properties": {
+      "waitOnCompletion": "boolean — true waits for child to finish before continuing (default true)",
+      "parameters": "object — parameters to pass to child pipeline"
+    },
+    "working_example": {
+      "description": "Master pipeline calling child pipeline per table with parameters",
+      "json": {
+        "name": "RunChildPipeline",
+        "type": "ExecutePipeline",
+        "dependsOn": [],
+        "typeProperties": {
+          "pipeline": {
+            "referenceName": "pl_watermark_incremental",
+            "type": "PipelineReference"
+          },
+          "waitOnCompletion": true,
+          "parameters": {
+            "table_name": {"value": "@item().table_name", "type": "Expression"},
+            "watermark_column": {"value": "@item().watermark_column", "type": "Expression"},
+            "target_lakehouse": {"value": "@pipeline().parameters.target_lakehouse", "type": "Expression"}
+          }
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "Script",
+    "description": "Executes SQL scripts against a connected database or Lakehouse. Use for watermark updates, metadata logging, DDL operations, and stored procedure calls. Unlike Stored Procedure Activity, Script supports Lakehouse SQL endpoint.",
+    "required_properties": ["name", "type", "typeProperties.scripts"],
+    "key_properties": {
+      "scripts": "array of {text, type} — text is the SQL, type is Query (returns rows) or NonQuery (DML)",
+      "linkedService": "reference to the SQL connection"
+    },
+    "working_example": {
+      "description": "Log pipeline run to metadata table",
+      "json": {
+        "name": "LogPipelineRun",
+        "type": "Script",
+        "dependsOn": [{"activity": "CopyData", "dependencyConditions": ["Succeeded", "Failed"]}],
+        "typeProperties": {
+          "scripts": [
+            {
+              "text": {
+                "value": "@concat('INSERT INTO dbo.pipeline_run_log (pipeline_name, run_id, status, rows_copied, start_time, end_time) VALUES (''', pipeline().Pipeline, ''', ''', pipeline().RunId, ''', ''', if(equals(activity('CopyData').Status, 'Succeeded'), 'SUCCESS', 'FAILED'), ''', ', string(activity('CopyData').output.rowsCopied), ', ''', pipeline().TriggerTime, ''', ''', utcNow(), ''')')",
+                "type": "Expression"
+              },
+              "type": "NonQuery"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "ExecuteDataflow",
+    "description": "Triggers a Dataflow Gen2 refresh. Use when the ingestion logic is built in Dataflow Gen2 (SaaS sources, Excel, SharePoint). Always wrap in a pipeline for scheduling, error handling, and chaining with Notebook Activities.",
+    "required_properties": ["name", "type", "typeProperties.dataflow.referenceName"],
+    "key_properties": {
+      "compute": "object — optional compute settings: coreCount, computeType (General | MemoryOptimized | ComputeOptimized)"
+    },
+    "working_example": {
+      "description": "Trigger Dataflow Gen2 for SharePoint ingestion",
+      "json": {
+        "name": "RefreshSharePointDataflow",
+        "type": "ExecuteDataflow",
+        "dependsOn": [],
+        "policy": {"timeout": "1.00:00:00", "retry": 1, "retryIntervalInSeconds": 120},
+        "typeProperties": {
+          "dataflow": {
+            "referenceName": "df_sharepoint_finance",
+            "type": "DataflowReference"
+          },
+          "compute": {
+            "coreCount": 8,
+            "computeType": "General"
+          }
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "ExecuteNotebook",
+    "description": "Triggers a Fabric Notebook. Use for Spark-based transformations, complex business logic, large file processing, and Delta table operations. The notebook runs on a Spark cluster — expect 30-90s startup unless cluster is warm.",
+    "required_properties": ["name", "type", "typeProperties.notebookId OR typeProperties.notebook.referenceName"],
+    "key_properties": {
+      "parameters": "object — key-value pairs passed to notebook as widgets (notebookutils.notebook.getArgument('key'))",
+      "sparkPool": "object — optional Spark pool reference. If omitted, uses workspace default",
+      "conf": "object — Spark configuration overrides"
+    },
+    "parameter_access_in_notebook": "notebookutils.notebook.getArgument('parameter_name') or mssparkutils.notebook.getArgument('parameter_name')",
+    "working_example": {
+      "description": "Run Silver transformation notebook with parameters",
+      "json": {
+        "name": "RunSilverTransform",
+        "type": "ExecuteNotebook",
+        "dependsOn": [{"activity": "CopyToBronze", "dependencyConditions": ["Succeeded"]}],
+        "policy": {"timeout": "0.04:00:00", "retry": 1, "retryIntervalInSeconds": 60},
+        "typeProperties": {
+          "notebook": {
+            "referenceName": "nb_transform_orders_silver",
+            "type": "NotebookReference"
+          },
+          "parameters": {
+            "source_table": {
+              "value": {
+                "value": "@pipeline().parameters.source_table_name",
+                "type": "Expression"
+              },
+              "type": "string"
+            },
+            "ingest_date": {
+              "value": {
+                "value": "@formatDateTime(utcNow(), 'yyyy-MM-dd')",
+                "type": "Expression"
+              },
+              "type": "string"
+            },
+            "run_id": {
+              "value": {
+                "value": "@pipeline().RunId",
+                "type": "Expression"
+              },
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "activity_type": "SetVariable",
+    "description": "Sets or updates a pipeline variable. Variables are scoped to the current pipeline run only — do NOT use for state that must survive between runs. Use for counters, flags, and intermediate values within a run.",
+    "required_properties": ["name", "type", "typeProperties.variableName", "typeProperties.value"],
+    "note": "Variables used in SetVariable must be declared in the pipeline variables section with a default value and type (String, Integer, Boolean, Array, Float)",
+    "working_example": {
+      "description": "Increment a page counter variable",
+      "json": {
+        "name": "IncrementPageCounter",
+        "type": "SetVariable",
+        "dependsOn": [{"activity": "CallAPI", "dependencyConditions": ["Succeeded"]}],
+        "typeProperties": {
+          "variableName": "current_page",
+          "value": {
+            "value": "@add(variables('current_page'), 1)",
+            "type": "Expression"
+          }
+        }
+      }
+    }
+  }
+]

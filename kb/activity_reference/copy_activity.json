@@ -1,0 +1,192 @@
+{
+  "activity_type": "Copy",
+  "description": "Moves data from a source connector to a sink connector. Use for data movement with no or minimal transformation. Supports 100+ connectors. Does not require Spark — runs on pipeline runtime, starts in seconds.",
+  "required_properties": [
+    "name",
+    "type",
+    "typeProperties.source.type",
+    "typeProperties.sink.type"
+  ],
+  "optional_properties": [
+    "dependsOn",
+    "policy",
+    "inputs",
+    "outputs",
+    "typeProperties.translator",
+    "typeProperties.enableStaging",
+    "typeProperties.parallelCopies",
+    "typeProperties.dataIntegrationUnits"
+  ],
+  "valid_source_types": [
+    "SqlServerSource",
+    "AzureSqlSource",
+    "AzureSqlMISource",
+    "OracleSource",
+    "PostgreSqlSource",
+    "MySqlSource",
+    "DelimitedTextSource",
+    "ParquetSource",
+    "JsonSource",
+    "ExcelSource",
+    "XmlSource",
+    "BinarySource",
+    "RestSource",
+    "HttpSource",
+    "AzureDataLakeStoreSource",
+    "AzureBlobFSSource",
+    "LakehouseTableSource",
+    "LakehouseFileSource",
+    "CosmosDbSqlApiSource",
+    "SalesforceSource",
+    "SharePointOnlineListSource"
+  ],
+  "valid_sink_types": [
+    "LakehouseTableSink",
+    "LakehouseFileSink",
+    "DelimitedTextSink",
+    "ParquetSink",
+    "JsonSink",
+    "BinarySink",
+    "AzureDataLakeStoreSink",
+    "AzureBlobFSSink",
+    "SqlServerSink",
+    "AzureSqlSink"
+  ],
+  "source_type_properties": {
+    "SqlServerSource": {
+      "sqlReaderQuery": "string — optional SQL query. If omitted, reads entire table from input dataset",
+      "queryTimeout": "string — format HH:mm:ss, default 02:00:00",
+      "partitionOption": "enum — None | PhysicalPartitionsOfTable | DynamicRange",
+      "partitionSettings": "object — required when partitionOption = DynamicRange"
+    },
+    "DelimitedTextSource": {
+      "storeSettings": {
+        "type": "AzureBlobFSReadSettings or AzureDataLakeStoreReadSettings",
+        "recursive": "boolean",
+        "wildcardFolderPath": "string — e.g. bronze/orders/*",
+        "wildcardFileName": "string — e.g. *.csv",
+        "enablePartitionDiscovery": "boolean",
+        "modifiedDatetimeStart": "expression — for incremental file reads"
+      },
+      "formatSettings": {
+        "type": "DelimitedTextReadSettings",
+        "skipLineCount": "integer — lines to skip at top"
+      }
+    },
+    "ParquetSource": {
+      "storeSettings": {
+        "type": "AzureBlobFSReadSettings",
+        "recursive": "boolean",
+        "wildcardFileName": "string"
+      }
+    },
+    "RestSource": {
+      "httpRequestTimeout": "string",
+      "requestInterval": "string — wait between paginated requests e.g. 00:00:02",
+      "additionalHeaders": "object",
+      "paginationRules": {
+        "AbsoluteUrl": "string — next page URL from response body path e.g. $.next_url",
+        "QueryParameters.offset": "integer — for offset-based pagination"
+      }
+    },
+    "LakehouseTableSource": {
+      "timestampAsOf": "string — time travel query",
+      "versionAsOf": "integer — Delta version travel"
+    }
+  },
+  "sink_type_properties": {
+    "LakehouseTableSink": {
+      "tableOption": "enum — autoCreate | none",
+      "writeBehavior": "enum — append | overwrite | upsert",
+      "upsertSettings": {
+        "useTempDB": "boolean",
+        "keys": "array of string — business key columns for upsert"
+      }
+    },
+    "LakehouseFileSink": {
+      "copyBehavior": "enum — PreserveHierarchy | FlattenHierarchy | MergeFiles"
+    },
+    "DelimitedTextSink": {
+      "storeSettings": {
+        "type": "AzureBlobFSWriteSettings",
+        "copyBehavior": "string"
+      },
+      "formatSettings": {
+        "type": "DelimitedTextWriteSettings",
+        "quoteAllText": "boolean",
+        "fileExtension": "string — e.g. .csv"
+      }
+    }
+  },
+  "policy_defaults": {
+    "timeout": "0.12:00:00",
+    "retry": 3,
+    "retryIntervalInSeconds": 60,
+    "secureOutput": false,
+    "secureInput": false
+  },
+  "outputs": {
+    "rowsCopied": "integer — accessible as @{activity('ActivityName').output.rowsCopied}",
+    "rowsRead": "integer",
+    "throughput": "float — MB/s",
+    "errors": "array — list of errors if any"
+  },
+  "working_examples": [
+    {
+      "description": "Copy SQL Server table incrementally to Lakehouse Bronze (append)",
+      "json": {
+        "name": "CopyIncrementalOrders",
+        "type": "Copy",
+        "dependsOn": [{"activity": "LookupWatermark", "dependencyConditions": ["Succeeded"]}],
+        "policy": {"timeout": "0.12:00:00", "retry": 3, "retryIntervalInSeconds": 60},
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": {
+              "value": "@concat('SELECT * FROM dbo.orders WHERE modified_at > ''', activity('LookupWatermark').output.firstRow.last_watermark, ''' AND modified_at <= ''', utcNow(), '''')",
+              "type": "Expression"
+            },
+            "queryTimeout": "02:00:00",
+            "partitionOption": "None"
+          },
+          "sink": {
+            "type": "LakehouseTableSink",
+            "tableOption": "autoCreate",
+            "writeBehavior": "append"
+          },
+          "enableStaging": false,
+          "dataIntegrationUnits": 4
+        }
+      }
+    },
+    {
+      "description": "Copy CSV files from ADLS matching a wildcard pattern to Lakehouse Files",
+      "json": {
+        "name": "CopyFilesToBronze",
+        "type": "Copy",
+        "dependsOn": [],
+        "policy": {"timeout": "0.04:00:00", "retry": 2, "retryIntervalInSeconds": 30},
+        "typeProperties": {
+          "source": {
+            "type": "DelimitedTextSource",
+            "storeSettings": {
+              "type": "AzureBlobFSReadSettings",
+              "recursive": false,
+              "wildcardFolderPath": "landing/sales",
+              "wildcardFileName": "sales_*.csv",
+              "enablePartitionDiscovery": false
+            },
+            "formatSettings": {
+              "type": "DelimitedTextReadSettings"
+            }
+          },
+          "sink": {
+            "type": "LakehouseFileSink",
+            "copyBehavior": "PreserveHierarchy"
+          },
+          "enableStaging": false
+        }
+      }
+    }
+  ]
+}
